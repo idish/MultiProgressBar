@@ -40,6 +40,10 @@ class MultiProgressBar @JvmOverloads constructor(
     private var isNeedRestoreProgressAfterRecreate: Boolean = false
     private var singleDisplayedTime: Float = 1F
 
+    // Each step's own length in ms (stories of different lengths), or null for equal steps of
+    // singleDisplayedTime with a shorter last step. Not kept across recreation: set it again.
+    private var stepDurationsMs: LongArray? = null
+
     private var stepChangeListener: ProgressStepChangeListener? = null
     private var finishListener: ProgressFinishListener? = null
     private var progressPercents: Int
@@ -258,7 +262,7 @@ class MultiProgressBar @JvmOverloads constructor(
                     paint
                 )
             }
-            val progressMultiplier = if (step == countOfProgressSteps - 1) {
+            val progressMultiplier = if (step == countOfProgressSteps - 1 && stepDurationsMs == null) {
                 if (totalVideoDurationInMS % (singleDisplayedTime * 1000) == 0f) {
                     currentAbsoluteProgress / progressPercents - step
                 } else {
@@ -312,6 +316,16 @@ class MultiProgressBar @JvmOverloads constructor(
     }
 
     fun getProgressStepsCount(): Int = countOfProgressSteps
+
+    /**
+     * Gives each step its own length in milliseconds, for stories that aren't all the same length.
+     * Steps stay the same width; only how long each one takes to fill changes. Pass null (the
+     * default) for equal steps of [setSingleDisplayedTime] and a shorter last step.
+     * Set the steps count to the same number of steps.
+     */
+    fun setStepDurations(durationsMs: LongArray?) {
+        stepDurationsMs = durationsMs?.takeIf { it.isNotEmpty() }?.copyOf()
+    }
 
     fun start() {
         if (isProgressIsRunning) return
@@ -406,6 +420,11 @@ class MultiProgressBar @JvmOverloads constructor(
     }
 
     private fun internalStartProgress() {
+        val durations = stepDurationsMs
+        if (durations != null) {
+            internalStartStepProgress(durations)
+            return
+        }
         val maxValue = if (singleDisplayedTime.toDouble() == totalVideoDurationInMS / 1000.0) {
             100f
         } else {
@@ -474,6 +493,43 @@ class MultiProgressBar @JvmOverloads constructor(
             interpolator = LinearInterpolator()
         }
 
+        activeAnimator?.start()
+    }
+
+    // Fills the current step in its own length, then starts the next one.
+    private fun internalStartStepProgress(durations: LongArray) {
+        val maxValue = (countOfProgressSteps * progressPercents).toFloat()
+        val step = (animatedAbsoluteProgress / progressPercents).toInt()
+        if (step >= countOfProgressSteps || animatedAbsoluteProgress >= maxValue) {
+            currentAbsoluteProgress = maxValue
+            animatedAbsoluteProgress = maxValue
+            isProgressIsRunning = false
+            invalidate()
+            finishListener?.onProgressFinished()
+            return
+        }
+        val stepEnd = (step + 1F) * progressPercents
+        val stepDuration = durations.getOrElse(step) { durations.last() }.coerceAtLeast(1L)
+        val remainingFraction = ((stepEnd - animatedAbsoluteProgress) / progressPercents).coerceIn(0F, 1F)
+        if (displayedStepForListener != step) {
+            displayedStepForListener = step
+            stepChangeListener?.onProgressStepChange(step)
+        }
+        isProgressIsRunning = true
+        activeAnimator = ValueAnimator.ofFloat(animatedAbsoluteProgress, stepEnd).apply {
+            duration = (stepDuration * remainingFraction).toLong().coerceAtLeast(1L)
+            interpolator = LinearInterpolator()
+            addUpdateListener { animator ->
+                val value = animator.animatedValue as Float
+                currentAbsoluteProgress = value
+                animatedAbsoluteProgress = value
+                invalidate()
+                if (value >= stepEnd) {
+                    animator.removeAllUpdateListeners()
+                    internalStartStepProgress(durations)
+                }
+            }
+        }
         activeAnimator?.start()
     }
 
